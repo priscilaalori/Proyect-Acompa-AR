@@ -17,6 +17,23 @@ public class ReminderTimingTest {
         assertFalse(ReminderTiming.dueToday("2026-10-30", "09:00", atNine - 1, argentina));
         assertTrue(ReminderTiming.dueToday("2026-10-30", "09:00", atNine, argentina));
     }
+    @Test public void appointmentAlertIsAtSixThePreviousDay() {
+        long appointment = ReminderTiming.scheduledMillis("2026-11-01", "08:00", argentina);
+        assertEquals(Instant.parse("2026-10-31T21:00:00Z").toEpochMilli(),
+            ReminderTiming.appointmentAlertMillis(appointment, true, argentina));
+    }
+    @Test public void sameDayAppointmentAlertStartsAtSevenOrThreeHoursBefore() {
+        assertEquals(-1, sameDayAlert("06:59"));
+        assertEquals(-1, sameDayAlert("07:00"));
+        assertEquals(Instant.parse("2026-10-30T10:00:00Z").toEpochMilli(), sameDayAlert("07:01"));
+        assertEquals(Instant.parse("2026-10-30T10:00:00Z").toEpochMilli(), sameDayAlert("08:00"));
+        assertEquals(Instant.parse("2026-10-30T11:30:00Z").toEpochMilli(), sameDayAlert("11:30"));
+        assertEquals(-1, sameDayAlert("25:00"));
+    }
+    private long sameDayAlert(String time) {
+        long appointment = ReminderTiming.scheduledMillis("2026-10-30", time, argentina);
+        return ReminderTiming.appointmentAlertMillis(appointment, false, argentina);
+    }
     @Test public void doesNotReplayHistoricalOrFutureReminders() {
         assertFalse(ReminderTiming.dueToday("2026-10-29", "09:00", atNine, argentina));
         assertFalse(ReminderTiming.dueToday("2026-10-31", "09:00", atNine, argentina));
