@@ -22,6 +22,17 @@ final class ReminderTiming {
             && CareVisibility.isToday(date, Instant.ofEpochMilli(now).atZone(zone).toLocalDate());
     }
 
+    static long appointmentAlertMillis(long appointment, boolean previousDay, ZoneId zone) {
+        if (appointment < 0) return -1;
+        LocalDate date = Instant.ofEpochMilli(appointment).atZone(zone).toLocalDate();
+        if (previousDay) {
+            return date.minusDays(1).atTime(18, 0).atZone(zone).toInstant().toEpochMilli();
+        }
+        long morning = date.atTime(7, 0).atZone(zone).toInstant().toEpochMilli();
+        if (appointment <= morning) return -1;
+        return Math.max(morning, appointment - 3 * 60 * 60 * 1000L);
+    }
+
     static long nextDayStart(long now, ZoneId zone) {
         return Instant.ofEpochMilli(now).atZone(zone).toLocalDate().plusDays(1)
             .atStartOfDay(zone).toInstant().toEpochMilli();

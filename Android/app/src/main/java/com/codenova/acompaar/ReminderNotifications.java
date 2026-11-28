@@ -11,17 +11,22 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.util.AtomicFile;
+import androidx.core.app.NotificationCompat;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.Iterator;
 
 final class ReminderNotifications {
     private static final String CHANNEL = "care_reminders";
+    private static final String APPOINTMENT_ALERT = "appointment";
+    static final String PREVIOUS_DAY = "care.appointment.previous_day";
+    static final String SAME_DAY = "care.appointment.same_day";
     private static final Object NETWORK_LOCK = new Object();
     private ReminderNotifications() { }
 
@@ -64,33 +69,42 @@ final class ReminderNotifications {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
     private static PendingIntent action(Context c, int id, String action, boolean done) {
+        return action(c, id, action, done, -1, PendingIntent.FLAG_UPDATE_CURRENT);
+    }
+    private static PendingIntent action(Context c, int id, String action, boolean done, long when, int flags) {
         Intent intent = new Intent(c, ReminderReceiver.class).setAction(action)
             .setData(android.net.Uri.parse("acompaar://reminder/" + id + "/" + action + "/" + done))
-            .putExtra("id", id).putExtra("done", done)
+            .putExtra("id", id).putExtra("done", done).putExtra("when", when)
             .putExtra("generation", read(c).optString("generation"));
         return PendingIntent.getBroadcast(c, 0, intent,
-            PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            flags | PendingIntent.FLAG_IMMUTABLE);
+    }
+    private static NotificationCompat.Builder notification(Context c, int id, String title, String text) {
+        return new NotificationCompat.Builder(c, CHANNEL)
+            .setSmallIcon(R.drawable.ic_pill).setContentTitle(title).setContentText(text)
+            .setStyle(new NotificationCompat.BigTextStyle().bigText(text)).setContentIntent(open(c, id))
+            .setVisibility(Notification.VISIBILITY_PRIVATE);
+    }
+    private static boolean canNotify(Context c, NotificationManager nm) {
+        return nm.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33
+            || c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
     }
     private static void notify(Context c, int id, String title, String text, boolean answers, boolean medicine) {
         NotificationManager nm = manager(c);
-        if (Build.VERSION.SDK_INT >= 33 && c.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-            != PackageManager.PERMISSION_GRANTED) return;
-        Notification.Builder builder = new Notification.Builder(c, CHANNEL)
-            .setSmallIcon(R.drawable.ic_pill).setContentTitle(title).setContentText(text)
-            .setStyle(new Notification.BigTextStyle().bigText(text)).setContentIntent(open(c, id))
-            .setVisibility(Notification.VISIBILITY_PRIVATE).setOnlyAlertOnce(true).setAutoCancel(!answers);
+        if (!canNotify(c, nm)) return;
+        NotificationCompat.Builder builder = notification(c, id, title, text)
+            .setOnlyAlertOnce(true).setAutoCancel(!answers);
         if (answers) {
             if (medicine) {
                 long now = System.currentTimeMillis();
                 ZoneId zone = ZoneId.systemDefault();
                 builder.setTimeoutAfter(ReminderTiming.nextDayStart(now, zone) - now);
+            } else {
+                builder.setSilent(true);
             }
-            builder.addAction(new Notification.Action.Builder(null, medicine ? "Lo tomé" : "Asistí",
-                action(c, id, "care.answer", true)).build());
-            builder.addAction(new Notification.Action.Builder(null, medicine ? "No lo tomé" : "No asistí",
-                action(c, id, "care.answer", false)).build());
-            builder.addAction(new Notification.Action.Builder(null, "Escuchar",
-                action(c, id, "care.speak", false)).build());
+            builder.addAction(0, medicine ? "Lo tomé" : "Asistí", action(c, id, "care.answer", true));
+            builder.addAction(0, medicine ? "No lo tomé" : "No asistí", action(c, id, "care.answer", false));
+            builder.addAction(0, "Escuchar", action(c, id, "care.speak", false));
         }
         nm.notify("care", id, builder.build());
     }
@@ -98,16 +112,36 @@ final class ReminderNotifications {
         return ReminderTiming.scheduledMillis(item.optString("fecha"), item.optString("hora"), ZoneId.systemDefault());
     }
     private static void cancel(Context c, int id) {
-        c.getSystemService(AlarmManager.class).cancel(action(c, id, "care.alarm", false));
-        manager(c).cancel("care", id);
+        AlarmManager alarms = c.getSystemService(AlarmManager.class);
+        for (String alarm : new String[]{"care.alarm", PREVIOUS_DAY, SAME_DAY}) {
+            PendingIntent intent = action(c, id, alarm, false, -1, PendingIntent.FLAG_NO_CREATE);
+            if (intent != null) {
+                alarms.cancel(intent);
+                intent.cancel();
+            }
+        }
+        NotificationManager nm = manager(c);
+        nm.cancel("care", id);
+        nm.cancel(APPOINTMENT_ALERT, id);
     }
     private static void schedule(Context c, JSONObject item) {
         int id = item.optInt("idRecordatorio");
         long when = time(item);
         if (id <= 0 || when < 0) return;
-        if (when <= System.currentTimeMillis()) { deliver(c, id); return; }
+        long now = System.currentTimeMillis();
+        if (when <= now) { deliver(c, id); return; }
+        if ("TURNO".equals(item.optString("tipo"))) {
+            ZoneId zone = ZoneId.systemDefault();
+            long previous = ReminderTiming.appointmentAlertMillis(when, true, zone);
+            long same = ReminderTiming.appointmentAlertMillis(when, false, zone);
+            if (previous > now) setAlarm(c, id, PREVIOUS_DAY, previous);
+            if (same > now) setAlarm(c, id, SAME_DAY, same);
+        }
+        setAlarm(c, id, "care.alarm", when);
+    }
+    private static void setAlarm(Context c, int id, String alarm, long when) {
         AlarmManager alarms = c.getSystemService(AlarmManager.class);
-        PendingIntent intent = action(c, id, "care.alarm", false);
+        PendingIntent intent = action(c, id, alarm, false, when, PendingIntent.FLAG_UPDATE_CURRENT);
         try {
             if (Build.VERSION.SDK_INT < 31 || alarms.canScheduleExactAlarms())
                 alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, intent);
@@ -154,19 +188,25 @@ final class ReminderNotifications {
             if (item == null || item.optInt("idRecordatorio") <= 0) continue;
             String key = Integer.toString(item.optInt("idRecordatorio"));
             if (!item.isNull("cumplimiento") || "CANCELADO".equals(item.optString("estado"))) {
-                outbox.remove(key); shown.remove(key); cancel(c, Integer.parseInt(key));
+                outbox.remove(key); shown.remove(key);
             } else if ("MEDICAMENTO".equals(item.optString("tipo")) || "TURNO".equals(item.optString("tipo"))) {
-                if (time(item) != time(object(old, key))) shown.remove(key);
                 put(items, key, item);
             }
         }
+        java.util.ArrayList<Integer> changed = new java.util.ArrayList<>();
         Iterator<String> keys = old.keys();
         while (keys.hasNext()) {
             String key = keys.next();
-            if (!items.has(key)) { cancel(c, Integer.parseInt(key)); outbox.remove(key); shown.remove(key); }
+            if (!items.has(key)) outbox.remove(key);
+            if (!items.has(key) || time(object(old, key)) != time(object(items, key))) {
+                shown.remove(key);
+                changed.add(Integer.parseInt(key));
+            }
         }
         put(data, "items", items); put(data, "outbox", outbox); put(data, "shown", shown);
-        if (write(c, data)) restore(c);
+        if (!write(c, data)) return;
+        for (int id : changed) cancel(c, id);
+        restore(c);
     }
 
     static synchronized void restore(Context c) {
@@ -197,10 +237,34 @@ final class ReminderNotifications {
         // No vuelvo a avisar sobre tomas o turnos de días anteriores.
         if (!ReminderTiming.dueToday(item.optString("fecha"), item.optString("hora"),
             System.currentTimeMillis(), ZoneId.systemDefault())) return;
-        if (!manager(c).areNotificationsEnabled()) return;
+        NotificationManager nm = manager(c);
+        if (!canNotify(c, nm)) return;
+        boolean medicine = "MEDICAMENTO".equals(item.optString("tipo"));
+        if (!medicine) nm.cancel(APPOINTMENT_ALERT, id);
         notify(c, id, item.optString("nombre"), item.optString("hora") + " · " + item.optString("detalle"),
-            true, "MEDICAMENTO".equals(item.optString("tipo")));
+            true, medicine);
         put(shown, key, true); put(data, "shown", shown); write(c, data);
+        if (medicine && ReminderSpeechService.enabled(c)) readAloud(c, id);
+    }
+
+    static synchronized void deliverAppointmentAlert(Context c, int id, boolean previousDay, long expected) {
+        JSONObject data = read(c);
+        String key = Integer.toString(id);
+        JSONObject item = object(object(data, "items"), key);
+        if (!"TURNO".equals(item.optString("tipo")) || object(data, "outbox").has(key)) return;
+        ZoneId zone = ZoneId.systemDefault();
+        long appointment = time(item);
+        long alert = ReminderTiming.appointmentAlertMillis(appointment, previousDay, zone);
+        long now = System.currentTimeMillis();
+        if (alert < 0 || expected != alert || now < alert || now >= appointment
+            || now >= ReminderTiming.nextDayStart(alert, zone)) return;
+        NotificationManager nm = manager(c);
+        if (!canNotify(c, nm)) return;
+        String title = previousDay ? "Mañana tenés un turno médico" : "Hoy tenés un turno médico";
+        String text = item.optString("hora") + " · " + item.optString("nombre") + " · " + item.optString("detalle");
+        nm.notify(APPOINTMENT_ALERT, id, notification(c, id, title, text)
+            .setAutoCancel(true).setTimeoutAfter(appointment - now)
+            .addAction(0, "Escuchar", action(c, id, "care.speak", false)).build());
         if (ReminderSpeechService.enabled(c)) readAloud(c, id);
     }
 
@@ -208,11 +272,17 @@ final class ReminderNotifications {
         JSONObject data = read(c);
         String key = Integer.toString(id);
         JSONObject item = object(object(data, "items"), key);
-        if (!item.has("idRecordatorio") || object(data, "outbox").has(key)
-            || !ReminderTiming.dueToday(item.optString("fecha"), item.optString("hora"),
-                System.currentTimeMillis(), ZoneId.systemDefault())) return;
-        ReminderSpeechService.play(c, ReminderSpeechText.format("MEDICAMENTO".equals(item.optString("tipo")),
-            item.optString("nombre"), item.optString("hora"), item.optString("detalle")));
+        if (!item.has("idRecordatorio") || object(data, "outbox").has(key)) return;
+        ZoneId zone = ZoneId.systemDefault();
+        long now = System.currentTimeMillis();
+        boolean medicine = "MEDICAMENTO".equals(item.optString("tipo"));
+        LocalDate date = Instant.ofEpochMilli(now).atZone(zone).toLocalDate();
+        boolean tomorrow = !medicine && date.plusDays(1).toString().equals(item.optString("fecha"));
+        boolean today = !medicine && date.toString().equals(item.optString("fecha"));
+        if (!tomorrow && !today && !ReminderTiming.dueToday(item.optString("fecha"), item.optString("hora"),
+            now, zone)) return;
+        ReminderSpeechService.play(c, ReminderSpeechText.format(medicine, item.optString("nombre"),
+            item.optString("hora"), item.optString("detalle"), tomorrow));
     }
 
     static synchronized void answer(Context c, int id, boolean done) {
